@@ -46,6 +46,10 @@ function createCommandPdf(orders) {
       pdf.fontSize(11).font("Helvetica")
         .text(`Q.tà: ${order.quantity || 1} pz   Misure: ${order.dimensions || ""}   Colore: ${order.color || ""}`);
       if (order.custom_notes) pdf.text(`Note: ${order.custom_notes}`);
+      const selectedOptions = Array.isArray(order.product_options) ? order.product_options : [];
+      if (selectedOptions.length) {
+        pdf.text(`Opzioni: ${selectedOptions.map(option => `${option.groupName || option.group_name}: ${option.name}`).join(" · ")}`);
+      }
       pdf.moveDown(0.6);
     }
     pdf.end();
@@ -91,7 +95,43 @@ async function ensureSchema() {
       customer_id INTEGER,
       product_type_id INTEGER REFERENCES product_types(id),
       sub_category_id INTEGER REFERENCES sub_categories(id),
+      price_mode TEXT NOT NULL DEFAULT 'per_sqm',
       price_per_sqm NUMERIC NOT NULL
+    );
+    ALTER TABLE price_lists ADD COLUMN IF NOT EXISTS price_mode TEXT NOT NULL DEFAULT 'per_sqm';
+    CREATE TABLE IF NOT EXISTS customer_discounts (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      product_type_id INTEGER REFERENCES product_types(id) ON DELETE CASCADE,
+      sub_category_id INTEGER REFERENCES sub_categories(id) ON DELETE CASCADE,
+      discount_percent NUMERIC NOT NULL DEFAULT 0 CHECK (discount_percent >= 0 AND discount_percent <= 100),
+      CHECK (sub_category_id IS NULL OR product_type_id IS NOT NULL)
+    );
+    CREATE TABLE IF NOT EXISTS product_options (
+      id SERIAL PRIMARY KEY,
+      product_type_id INTEGER NOT NULL REFERENCES product_types(id) ON DELETE CASCADE,
+      sub_category_id INTEGER REFERENCES sub_categories(id) ON DELETE CASCADE,
+      group_name TEXT NOT NULL DEFAULT 'Altre opzioni',
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'option',
+      selection_mode TEXT NOT NULL DEFAULT 'single',
+      price_mode TEXT NOT NULL DEFAULT 'fixed',
+      amount NUMERIC NOT NULL DEFAULT 0,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      CHECK (kind IN ('option','color','work')),
+      CHECK (selection_mode IN ('single','multiple')),
+      CHECK (price_mode IN ('fixed','per_sqm','percent'))
+    );
+    ALTER TABLE product_options ADD COLUMN IF NOT EXISTS selection_mode TEXT NOT NULL DEFAULT 'single';
+    CREATE TABLE IF NOT EXISTS customer_option_prices (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      product_option_id INTEGER NOT NULL REFERENCES product_options(id) ON DELETE CASCADE,
+      price_mode TEXT NOT NULL,
+      amount NUMERIC NOT NULL DEFAULT 0,
+      UNIQUE(customer_id, product_option_id),
+      CHECK (price_mode IN ('fixed','per_sqm','percent'))
     );
     CREATE TABLE IF NOT EXISTS workers (
       id SERIAL PRIMARY KEY,
@@ -168,6 +208,8 @@ async function ensureSchema() {
     -- ✅ NUOVO CAMPO: prezzo manuale opzionale
     ALTER TABLE orders
       ADD COLUMN IF NOT EXISTS manual_price NUMERIC NULL;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS product_options JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS pricing_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb;
 
     -- ✅ CUSTOMER_ID opzionale sugli ordini (compatibilità con vecchi dati)
     ALTER TABLE orders
@@ -483,13 +525,24 @@ app.get("/api/price-lists", async (req, res) => {
 });
 app.post("/api/price-lists", async (req, res) => {
   try {
-    const { customerId, productTypeId, subCategoryId, pricePerSqm } = req.body;
-    const { rows } = await db.query(
-      `INSERT INTO price_lists(customer_id,product_type_id,sub_category_id,price_per_sqm)
-       VALUES($1,$2,$3,$4) RETURNING *;`,
-      [customerId, productTypeId, subCategoryId, pricePerSqm]
+    const { customerId, productTypeId, subCategoryId, pricePerSqm, priceMode = "per_sqm" } = req.body;
+    if (!productTypeId || !Number.isFinite(Number(pricePerSqm)) || Number(pricePerSqm) < 0) {
+      return res.status(400).json({ error: "Tipo prodotto e prezzo non negativo richiesti" });
+    }
+    if (!["per_sqm", "fixed"].includes(priceMode)) return res.status(400).json({ error: "Modalità di prezzo non valida" });
+    const existing = await db.query(
+      `SELECT id FROM price_lists WHERE customer_id IS NOT DISTINCT FROM $1::int
+         AND product_type_id=$2 AND sub_category_id IS NOT DISTINCT FROM $3::int LIMIT 1;`,
+      [customerId || null, productTypeId, subCategoryId || null]
     );
-    res.status(201).json(rows[0]);
+    const saved = existing.rows[0]
+      ? await db.query("UPDATE price_lists SET price_per_sqm=$1,price_mode=$2 WHERE id=$3 RETURNING *;", [Number(pricePerSqm), priceMode, existing.rows[0].id])
+      : await db.query(
+          `INSERT INTO price_lists(customer_id,product_type_id,sub_category_id,price_per_sqm,price_mode)
+           VALUES($1,$2,$3,$4,$5) RETURNING *;`,
+          [customerId || null, productTypeId, subCategoryId || null, Number(pricePerSqm), priceMode]
+        );
+    res.json(saved.rows[0]);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Impossibile creare price-list" });
@@ -516,6 +569,146 @@ app.delete("/api/price-lists/:id", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Impossibile cancellare price-list" });
+  }
+});
+
+// Sconti cliente: una regola più specifica (sottocategoria) prevale su quella
+// della categoria; in assenza si applica lo sconto di categoria o nessuno.
+app.get("/api/customer-discounts", async (req, res) => {
+  try {
+    const params = [];
+    let where = "";
+    if (req.query.customerId) {
+      params.push(req.query.customerId);
+      where = "WHERE d.customer_id=$1";
+    }
+    const { rows } = await db.query(
+      `SELECT d.*, c.name AS customer_name, pt.name AS product_type_name, sc.name AS sub_category_name
+         FROM customer_discounts d
+         JOIN customers c ON c.id=d.customer_id
+         LEFT JOIN product_types pt ON pt.id=d.product_type_id
+         LEFT JOIN sub_categories sc ON sc.id=d.sub_category_id
+         ${where}
+        ORDER BY c.name, pt.name NULLS FIRST, sc.name NULLS FIRST;`, params
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile caricare gli sconti cliente" });
+  }
+});
+
+app.post("/api/customer-discounts", async (req, res) => {
+  try {
+    const { customerId, productTypeId = null, subCategoryId = null, discountPercent } = req.body || {};
+    const pct = Number(discountPercent);
+    if (!customerId || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+      return res.status(400).json({ error: "Cliente e sconto tra 0 e 100 richiesti" });
+    }
+    if (subCategoryId && !productTypeId) {
+      return res.status(400).json({ error: "Seleziona anche la categoria per lo sconto di sottocategoria" });
+    }
+    const existing = await db.query(
+      `SELECT id FROM customer_discounts
+        WHERE customer_id=$1 AND product_type_id IS NOT DISTINCT FROM $2::int
+          AND sub_category_id IS NOT DISTINCT FROM $3::int LIMIT 1;`,
+      [customerId, productTypeId, subCategoryId]
+    );
+    const saved = existing.rows[0]
+      ? await db.query("UPDATE customer_discounts SET discount_percent=$1 WHERE id=$2 RETURNING *;", [pct, existing.rows[0].id])
+      : await db.query(
+          `INSERT INTO customer_discounts(customer_id,product_type_id,sub_category_id,discount_percent)
+           VALUES($1,$2,$3,$4) RETURNING *;`, [customerId, productTypeId, subCategoryId, pct]
+        );
+    res.status(200).json(saved.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile salvare lo sconto cliente" });
+  }
+});
+
+app.delete("/api/customer-discounts/:id", async (req, res) => {
+  try {
+    await db.query("DELETE FROM customer_discounts WHERE id=$1;", [req.params.id]);
+    res.status(204).end();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile eliminare lo sconto" });
+  }
+});
+
+// Opzioni selezionabili su ogni prodotto (es. tipo rete, binari, maniglie,
+// colori e lavorazioni). Il prezzo cliente, se presente, sostituisce quello base.
+app.get("/api/product-options", async (req, res) => {
+  try {
+    const { productTypeId, subCategoryId, customerId } = req.query;
+    if (!productTypeId) return res.status(400).json({ error: "productTypeId richiesto" });
+    const { rows } = await db.query(
+      `SELECT o.id, o.product_type_id, o.sub_category_id, o.group_name, o.name, o.kind,
+              o.selection_mode, o.price_mode, o.amount, o.enabled,
+              COALESCE(cp.price_mode,o.price_mode) AS effective_price_mode,
+              COALESCE(cp.amount,o.amount) AS effective_amount,
+              (cp.id IS NOT NULL) AS has_customer_price
+         FROM product_options o
+         LEFT JOIN customer_option_prices cp ON cp.product_option_id=o.id AND cp.customer_id=$3
+        WHERE o.product_type_id=$1 AND o.enabled=TRUE
+          AND (o.sub_category_id IS NULL OR o.sub_category_id=$2 OR $2 IS NULL)
+        ORDER BY o.group_name,o.id;`,
+      [productTypeId, subCategoryId || null, customerId || null]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile caricare le opzioni prodotto" });
+  }
+});
+
+app.post("/api/product-options", async (req, res) => {
+  try {
+    const { productTypeId, subCategoryId = null, groupName, name, kind = "option", selectionMode = "single", priceMode = "fixed", amount = 0 } = req.body || {};
+    if (!productTypeId || !String(name || "").trim()) return res.status(400).json({ error: "Tipo prodotto e nome opzione richiesti" });
+    if (!["option", "color", "work"].includes(kind) || !["single", "multiple"].includes(selectionMode) || !["fixed", "per_sqm", "percent"].includes(priceMode)) {
+      return res.status(400).json({ error: "Tipo o modalità di prezzo non validi" });
+    }
+    const { rows } = await db.query(
+      `INSERT INTO product_options(product_type_id,sub_category_id,group_name,name,kind,selection_mode,price_mode,amount)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *;`,
+      [productTypeId, subCategoryId, String(groupName || "Altre opzioni").trim(), String(name).trim(), kind, selectionMode, priceMode, Number(amount) || 0]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile creare l'opzione" });
+  }
+});
+
+app.delete("/api/product-options/:id", async (req, res) => {
+  try {
+    await db.query("DELETE FROM product_options WHERE id=$1;", [req.params.id]);
+    res.status(204).end();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile eliminare l'opzione" });
+  }
+});
+
+app.put("/api/customer-option-prices", async (req, res) => {
+  try {
+    const { customerId, productOptionId, priceMode, amount } = req.body || {};
+    if (!customerId || !productOptionId || !["fixed", "per_sqm", "percent"].includes(priceMode) || !Number.isFinite(Number(amount))) {
+      return res.status(400).json({ error: "Dati tariffa cliente non validi" });
+    }
+    const { rows } = await db.query(
+      `INSERT INTO customer_option_prices(customer_id,product_option_id,price_mode,amount)
+       VALUES($1,$2,$3,$4)
+       ON CONFLICT(customer_id,product_option_id) DO UPDATE
+         SET price_mode=EXCLUDED.price_mode,amount=EXCLUDED.amount
+       RETURNING *;`, [customerId, productOptionId, priceMode, Number(amount)]
+    );
+    res.json(rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile salvare la tariffa cliente" });
   }
 });
 
@@ -670,6 +863,8 @@ app.get("/api/orders", async (req, res) => {
          o.width_cm,
          o.color,
          o.custom_notes,
+         o.product_options,
+         o.pricing_breakdown,
          o.barcode,
          o.price_total,
          o.manual_price,
@@ -704,7 +899,8 @@ app.post("/api/orders", async (req, res) => {
       customNotes = "",
       phoneNumber = null,
       address = null,
-      manualPrice = null   // ✅ opzionale (usato se presente)
+      manualPrice = null,   // opzionale (usato se presente)
+      selectedOptionIds = []
     } = req.body;
 
     const legacy = parseLegacyDimensions(dimensions);
@@ -715,12 +911,18 @@ app.post("/api/orders", async (req, res) => {
     }
     const displayDimensions = `${normalizedHeight} x ${normalizedWidth}`;
     const area = (normalizedWidth * normalizedHeight) / 10000;
+    const orderQuantity = Math.max(1, Math.floor(Number(quantity) || 1));
 
     const pl = await db.query(
-      "SELECT price_per_sqm FROM price_lists WHERE product_type_id=$1 AND sub_category_id=$2;",
-      [productTypeId, subCategoryId]
+      `SELECT price_per_sqm,price_mode FROM price_lists
+        WHERE product_type_id=$1 AND (sub_category_id=$2 OR sub_category_id IS NULL)
+          AND (customer_id=$3 OR customer_id IS NULL)
+        ORDER BY (customer_id=$3) DESC NULLS LAST,
+                 (sub_category_id=$2) DESC NULLS LAST LIMIT 1;`,
+      [productTypeId, subCategoryId || null, customerId]
     );
     const pricePerSqm = pl.rows.length ? Number(pl.rows[0].price_per_sqm) : 0;
+    const basePriceMode = pl.rows[0]?.price_mode || "per_sqm";
 
     const ci = await db.query(
       "SELECT percent_increment FROM color_increments WHERE color=$1;",
@@ -728,7 +930,58 @@ app.post("/api/orders", async (req, res) => {
     );
     const percent = ci.rows[0] ? Number(ci.rows[0].percent_increment) : 0;
 
-    const priceTotal = pricePerSqm * area * (1 + percent / 100);
+    const discountResult = customerId
+      ? await db.query(
+          `SELECT discount_percent FROM customer_discounts
+            WHERE customer_id=$1 AND (product_type_id=$2 OR product_type_id IS NULL)
+              AND (sub_category_id=$3 OR sub_category_id IS NULL)
+            ORDER BY (sub_category_id=$3) DESC, (product_type_id=$2) DESC LIMIT 1;`,
+          [customerId, productTypeId, subCategoryId || null]
+        )
+      : { rows: [] };
+    const discountPercent = discountResult.rows[0] ? Number(discountResult.rows[0].discount_percent) : 0;
+    const optionIds = Array.isArray(selectedOptionIds)
+      ? [...new Set(selectedOptionIds.map(Number).filter(Number.isInteger))]
+      : [];
+    const optionsResult = optionIds.length
+      ? await db.query(
+          `SELECT o.id,o.name,o.group_name,o.kind,
+                  COALESCE(cp.price_mode,o.price_mode) AS price_mode,
+                  COALESCE(cp.amount,o.amount) AS amount
+             FROM product_options o
+             LEFT JOIN customer_option_prices cp ON cp.product_option_id=o.id AND cp.customer_id=$4
+            WHERE o.id=ANY($1::int[]) AND o.product_type_id=$2 AND o.enabled=TRUE
+              AND (o.sub_category_id IS NULL OR o.sub_category_id=$3);`,
+          [optionIds, productTypeId, subCategoryId || null, customerId]
+        )
+      : { rows: [] };
+    const basePrice = basePriceMode === "fixed"
+      ? pricePerSqm * orderQuantity
+      : pricePerSqm * area * orderQuantity;
+    const baseWithColor = basePrice * (1 + percent / 100);
+    let optionsTotal = 0;
+    for (const option of optionsResult.rows) {
+      const amount = Number(option.amount) || 0;
+      if (option.price_mode === "per_sqm") optionsTotal += amount * area * orderQuantity;
+      else if (option.price_mode === "percent") optionsTotal += baseWithColor * amount / 100;
+      else optionsTotal += amount * orderQuantity;
+    }
+    const beforeDiscount = baseWithColor + optionsTotal;
+    const priceTotal = beforeDiscount * (1 - discountPercent / 100);
+    const pricingBreakdown = {
+      baseUnitRate: pricePerSqm,
+      basePriceMode,
+      areaSqm: area,
+      quantity: orderQuantity,
+      totalAreaSqm: area * orderQuantity,
+      legacyColorPercent: percent,
+      options: optionsResult.rows.map(option => ({
+        id: option.id, name: option.name, groupName: option.group_name,
+        kind: option.kind, priceMode: option.price_mode, amount: Number(option.amount)
+      })),
+      discountPercent,
+      total: priceTotal
+    };
     const barcode = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
 
     const { rows } = await db.query(
@@ -747,14 +1000,16 @@ app.post("/api/orders", async (req, res) => {
          address,
          barcode,
          price_total,
-         manual_price
-       ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *;`,
+         manual_price,
+         product_options,
+         pricing_breakdown
+       ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb) RETURNING *;`,
       [
         customerId,
         customerName,
         productTypeId,
         subCategoryId,
-        quantity,
+        orderQuantity,
         displayDimensions,
         normalizedHeight,
         normalizedWidth,
@@ -764,7 +1019,9 @@ app.post("/api/orders", async (req, res) => {
         address,
         barcode,
         priceTotal,
-        manualPrice // può essere null
+        manualPrice, // può essere null
+        JSON.stringify(pricingBreakdown.options),
+        JSON.stringify(pricingBreakdown)
       ]
     );
     let teloCutsCreated = 0;
@@ -897,6 +1154,7 @@ app.get("/api/orders/barcode/:barcode", async (req, res) => {
          o.dimensions,
          o.color,
          o.custom_notes,
+         o.product_options,
          o.price_total,
          o.manual_price,
          COALESCE(o.manual_price, o.price_total) AS effective_price,
