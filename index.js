@@ -45,6 +45,10 @@ function createCommandPdf(orders) {
         .text(`${order.product_type_name || ""}${order.sub_category_name ? ` - ${order.sub_category_name}` : ""}`);
       pdf.fontSize(11).font("Helvetica")
         .text(`Q.tà: ${order.quantity || 1} pz   Misure: ${order.dimensions || ""}   Colore: ${order.color || ""}`);
+      const areaInfo = order.pricing_breakdown || {};
+      if (Number.isFinite(Number(areaInfo.actualAreaSqm))) {
+        pdf.text(`Superficie effettiva: ${Number(areaInfo.actualAreaSqm).toFixed(2)} m²   Fatturabile: ${Number(areaInfo.billableAreaSqm || 0).toFixed(2)} m² (minimo ${Number(areaInfo.minimumAreaSqm || 2).toFixed(2)} m²)`);
+      }
       if (order.custom_notes) pdf.text(`Note: ${order.custom_notes}`);
       const selectedOptions = Array.isArray(order.product_options) ? order.product_options : [];
       if (selectedOptions.length) {
@@ -99,6 +103,14 @@ async function ensureSchema() {
       price_per_sqm NUMERIC NOT NULL
     );
     ALTER TABLE price_lists ADD COLUMN IF NOT EXISTS price_mode TEXT NOT NULL DEFAULT 'per_sqm';
+    CREATE TABLE IF NOT EXISTS minimum_billables (
+      id SERIAL PRIMARY KEY,
+      customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE,
+      product_type_id INTEGER REFERENCES product_types(id) ON DELETE CASCADE,
+      sub_category_id INTEGER REFERENCES sub_categories(id) ON DELETE CASCADE,
+      min_area_sqm NUMERIC NOT NULL DEFAULT 2 CHECK (min_area_sqm >= 0),
+      CHECK (sub_category_id IS NULL OR product_type_id IS NOT NULL)
+    );
     CREATE TABLE IF NOT EXISTS customer_discounts (
       id SERIAL PRIMARY KEY,
       customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
@@ -572,6 +584,88 @@ app.delete("/api/price-lists/:id", async (req, res) => {
   }
 });
 
+// Minimo fatturabile per cliente, categoria e sottocategoria; senza regola vale 2 m².
+app.get("/api/minimum-billables", async (_req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT m.*, c.name AS customer_name, pt.name AS product_type_name, sc.name AS sub_category_name
+         FROM minimum_billables m
+         LEFT JOIN customers c ON c.id=m.customer_id
+         LEFT JOIN product_types pt ON pt.id=m.product_type_id
+         LEFT JOIN sub_categories sc ON sc.id=m.sub_category_id
+        ORDER BY c.name NULLS FIRST, pt.name NULLS FIRST, sc.name NULLS FIRST;`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile caricare i minimi fatturabili" });
+  }
+});
+
+app.get("/api/minimum-billables/effective", async (req, res) => {
+  try {
+    const { customerId, productTypeId, subCategoryId } = req.query;
+    if (!productTypeId) return res.json({ minAreaSqm: 2 });
+    const { rows } = await db.query(
+      `SELECT min_area_sqm FROM minimum_billables
+        WHERE (customer_id=$1 OR customer_id IS NULL)
+          AND (product_type_id=$2 OR product_type_id IS NULL)
+          AND (sub_category_id=$3 OR sub_category_id IS NULL)
+        ORDER BY CASE
+          WHEN customer_id=$1 AND product_type_id=$2 AND sub_category_id=$3 THEN 1
+          WHEN customer_id=$1 AND product_type_id=$2 AND sub_category_id IS NULL THEN 2
+          WHEN customer_id IS NULL AND product_type_id=$2 AND sub_category_id=$3 THEN 3
+          WHEN customer_id IS NULL AND product_type_id=$2 AND sub_category_id IS NULL THEN 4
+          WHEN customer_id=$1 AND product_type_id IS NULL THEN 5
+          WHEN customer_id IS NULL AND product_type_id IS NULL THEN 6
+          ELSE 7 END
+        LIMIT 1;`,
+      [customerId || null, productTypeId, subCategoryId || null]
+    );
+    res.json({ minAreaSqm: Number(rows[0]?.min_area_sqm ?? 2) });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile calcolare il minimo fatturabile" });
+  }
+});
+
+app.post("/api/minimum-billables", async (req, res) => {
+  try {
+    const { customerId = null, productTypeId = null, subCategoryId = null, minAreaSqm } = req.body || {};
+    const minimum = Number(minAreaSqm);
+    if (!Number.isFinite(minimum) || minimum < 0) return res.status(400).json({ error: "Il minimo deve essere un numero di m² pari o superiore a zero" });
+    if (subCategoryId && !productTypeId) return res.status(400).json({ error: "Seleziona anche la categoria per il minimo di sottocategoria" });
+    const existing = await db.query(
+      `SELECT id FROM minimum_billables
+        WHERE customer_id IS NOT DISTINCT FROM $1::int
+          AND product_type_id IS NOT DISTINCT FROM $2::int
+          AND sub_category_id IS NOT DISTINCT FROM $3::int LIMIT 1;`,
+      [customerId || null, productTypeId || null, subCategoryId || null]
+    );
+    const saved = existing.rows[0]
+      ? await db.query("UPDATE minimum_billables SET min_area_sqm=$1 WHERE id=$2 RETURNING *;", [minimum, existing.rows[0].id])
+      : await db.query(
+          `INSERT INTO minimum_billables(customer_id,product_type_id,sub_category_id,min_area_sqm)
+           VALUES($1,$2,$3,$4) RETURNING *;`,
+          [customerId || null, productTypeId || null, subCategoryId || null, minimum]
+        );
+    res.json(saved.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile salvare il minimo fatturabile" });
+  }
+});
+
+app.delete("/api/minimum-billables/:id", async (req, res) => {
+  try {
+    await db.query("DELETE FROM minimum_billables WHERE id=$1;", [req.params.id]);
+    res.status(204).end();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Impossibile eliminare il minimo fatturabile" });
+  }
+});
+
 // Sconti cliente: una regola più specifica (sottocategoria) prevale su quella
 // della categoria; in assenza si applica lo sconto di categoria o nessuno.
 app.get("/api/customer-discounts", async (req, res) => {
@@ -923,6 +1017,25 @@ app.post("/api/orders", async (req, res) => {
     );
     const pricePerSqm = pl.rows.length ? Number(pl.rows[0].price_per_sqm) : 0;
     const basePriceMode = pl.rows[0]?.price_mode || "per_sqm";
+    const minimumResult = await db.query(
+      `SELECT min_area_sqm FROM minimum_billables
+        WHERE (customer_id=$1 OR customer_id IS NULL)
+          AND (product_type_id=$2 OR product_type_id IS NULL)
+          AND (sub_category_id=$3 OR sub_category_id IS NULL)
+        ORDER BY CASE
+          WHEN customer_id=$1 AND product_type_id=$2 AND sub_category_id=$3 THEN 1
+          WHEN customer_id=$1 AND product_type_id=$2 AND sub_category_id IS NULL THEN 2
+          WHEN customer_id IS NULL AND product_type_id=$2 AND sub_category_id=$3 THEN 3
+          WHEN customer_id IS NULL AND product_type_id=$2 AND sub_category_id IS NULL THEN 4
+          WHEN customer_id=$1 AND product_type_id IS NULL THEN 5
+          WHEN customer_id IS NULL AND product_type_id IS NULL THEN 6
+          ELSE 7 END
+        LIMIT 1;`,
+      [customerId || null, productTypeId, subCategoryId || null]
+    );
+    const minimumAreaSqm = Number(minimumResult.rows[0]?.min_area_sqm ?? 2);
+    const billableAreaPerPieceSqm = Math.max(area, minimumAreaSqm);
+    const billableAreaSqm = billableAreaPerPieceSqm * orderQuantity;
 
     const ci = await db.query(
       "SELECT percent_increment FROM color_increments WHERE color=$1;",
@@ -957,12 +1070,12 @@ app.post("/api/orders", async (req, res) => {
       : { rows: [] };
     const basePrice = basePriceMode === "fixed"
       ? pricePerSqm * orderQuantity
-      : pricePerSqm * area * orderQuantity;
+      : pricePerSqm * billableAreaSqm;
     const baseWithColor = basePrice * (1 + percent / 100);
     let optionsTotal = 0;
     for (const option of optionsResult.rows) {
       const amount = Number(option.amount) || 0;
-      if (option.price_mode === "per_sqm") optionsTotal += amount * area * orderQuantity;
+      if (option.price_mode === "per_sqm") optionsTotal += amount * billableAreaSqm;
       else if (option.price_mode === "percent") optionsTotal += baseWithColor * amount / 100;
       else optionsTotal += amount * orderQuantity;
     }
@@ -972,6 +1085,10 @@ app.post("/api/orders", async (req, res) => {
       baseUnitRate: pricePerSqm,
       basePriceMode,
       areaSqm: area,
+      actualAreaSqm: area * orderQuantity,
+      minimumAreaSqm,
+      billableAreaPerPieceSqm,
+      billableAreaSqm,
       quantity: orderQuantity,
       totalAreaSqm: area * orderQuantity,
       legacyColorPercent: percent,
@@ -1155,6 +1272,7 @@ app.get("/api/orders/barcode/:barcode", async (req, res) => {
          o.color,
          o.custom_notes,
          o.product_options,
+         o.pricing_breakdown,
          o.price_total,
          o.manual_price,
          COALESCE(o.manual_price, o.price_total) AS effective_price,
