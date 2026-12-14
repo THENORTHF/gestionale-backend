@@ -1172,3 +1172,5 @@ app.delete("/api/workers/:id", async (req, res) => {
     res.status(500).json({ error: "Impossibile cancellare worker" });
   }
 });
+
+// Railway redeploy trigger; application behavior unchanged.
